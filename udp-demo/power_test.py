@@ -19,9 +19,13 @@ and put back afterwards (it also comes back on any reboot).
   power_test.py --max-amps 10                      steps up to 10 A in total
   power_test.py --max-amps 20 --steps 8 --hold 30
 
-The current is an estimate: --ma-per-led (default 60 mA, three colours at
-20 mA each at full white) times the LEDs lit. Real WS2812B often draw less;
-a clamp meter on the supply lead tells the truth.
+The current is an estimate of the LEDs' light: --ma-per-led (default 5 mA,
+measured on the pipes' 12 V strips at full white) times the LEDs lit, on top
+of the idle current (about 1.2 mA per LED and 0.2 A per controller, drawn
+even when dark). 5 V WS2812B draw about 60 mA per LED. A clamp meter on the
+supply lead tells the truth.
+
+  power_test.py --max-amps 5 --leds-per-output 288,288,144,144
 """
 import argparse, json, socket, subprocess, threading, time
 
@@ -30,24 +34,32 @@ from websockets.sync.client import connect
 ECHO_PORT = 5000
 HEARTBEAT_PORT = 5001
 OUTPUTS_PER_CONTROLLER = 4
-DEFAULT_BUDGET_MA = 1000
+DEFAULT_BUDGET_MA = 2000  # firmware default; restored if the old one is unknown
 
 
 def find_controllers(seconds=3):
+    """{ip: its current budget in mA, or None}, sorted by address"""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", HEARTBEAT_PORT))
     s.settimeout(0.5)
-    found = set()
+    found = {}
     end = time.time() + seconds
     while time.time() < end:
         try:
-            _, (ip, _) = s.recvfrom(1500)
-            found.add(ip)
+            data, (ip, _) = s.recvfrom(1500)
+            words = data.decode(errors="replace").split()
+            budget = None
+            if "budget" in words:
+                try:
+                    budget = int(words[words.index("budget") + 1].removesuffix("mA"))
+                except (ValueError, IndexError):
+                    pass
+            found[ip] = budget
         except socket.timeout:
             pass
     s.close()
-    return sorted(found, key=lambda ip: tuple(int(p) for p in ip.split(".")))
+    return dict(sorted(found.items(), key=lambda kv: tuple(int(p) for p in kv[0].split("."))))
 
 
 def set_budget(ip, ma):
@@ -100,20 +112,29 @@ def main():
     ap.add_argument("--max-amps", type=float, required=True, help="highest total current to try, A")
     ap.add_argument("--steps", type=int, default=6, help="steps up to --max-amps (default 6)")
     ap.add_argument("--hold", type=float, default=15, help="seconds per step (default 15)")
-    ap.add_argument("--leds-per-output", type=int, default=288, help="LEDs on each output, all chained strips (default 288)")
+    ap.add_argument("--leds-per-output", default="288",
+                    help="LEDs on each output, all chained strips: one number for all, or a list "
+                         "per output in order, e.g. 288,288,144,144 (default 288)")
     ap.add_argument("--outputs", type=int, help="outputs with LEDs (default: 4 per controller found)")
-    ap.add_argument("--ma-per-led", type=float, default=60, help="current of one LED at full white (default 60)")
+    ap.add_argument("--ma-per-led", type=float, default=5,
+                    help="light current of one LED at full white, mA (default 5: the pipes' 12 V strips)")
     ap.add_argument("--server", default="localhost:8080")
     a = ap.parse_args()
 
-    controllers = find_controllers()
+    budgets = find_controllers()
+    controllers = list(budgets)
     if not controllers:
         raise SystemExit("no controllers found (no heartbeats on UDP 5001)")
-    outputs = a.outputs or OUTPUTS_PER_CONTROLLER * len(controllers)
-    leds = outputs * a.leds_per_output
+    per_output = [int(n) for n in a.leds_per_output.split(",")]
+    outputs = a.outputs or (len(per_output) if len(per_output) > 1 else OUTPUTS_PER_CONTROLLER * len(controllers))
+    if len(per_output) == 1:
+        per_output *= outputs
+    if len(per_output) != outputs:
+        raise SystemExit(f"--leds-per-output lists {len(per_output)} outputs, but there are {outputs}")
+    leds = sum(per_output)
     full_amps = leds * a.ma_per_led / 1000
-    print(f"controllers: {', '.join(controllers)}; {outputs} outputs x {a.leds_per_output} LEDs = {leds} LEDs")
-    print(f"all of them full white would draw about {full_amps:.1f} A")
+    print(f"controllers: {', '.join(controllers)}; {outputs} outputs, LEDs {'+'.join(map(str, per_output))} = {leds}")
+    print(f"all of them full white would draw about {full_amps:.1f} A of light, on top of the idle current")
     if a.max_amps > full_amps:
         print(f"--max-amps {a.max_amps} is more than full white; stopping at {full_amps:.1f} A")
         a.max_amps = full_amps
@@ -152,7 +173,7 @@ def main():
                 amps = a.max_amps * step / a.steps
                 level = min(255, round(amps / full_amps * 255))
                 real = full_amps * level / 255
-                print(f"step {step}/{a.steps}: {real:.1f} A in total ({real / outputs:.2f} A per output), "
+                print(f"step {step}/{a.steps}: {real:.1f} A of light in total, "
                       f"white at {level}/255, {a.hold:.0f} s ...", flush=True)
                 if not show(level, a.hold):
                     show(0, 1)
@@ -165,12 +186,13 @@ def main():
             show(0, 1)
     finally:
         for ip in controllers:
+            before = budgets.get(ip) if budgets.get(ip) is not None else DEFAULT_BUDGET_MA
             try:
-                set_budget(ip, DEFAULT_BUDGET_MA)
+                print(f"{ip}: {set_budget(ip, before)} again")
             except Exception as e:
-                print(f"{ip}: could not restore the budget ({e}); a reboot restores it")
+                print(f"{ip}: could not restore the budget ({e}); a reboot restores the default")
         subprocess.run(["systemctl", "--user", "start", "demo-cycle"], check=False)
-        print(f"budget back to {DEFAULT_BUDGET_MA} mA per output; demo loop restarted")
+        print("demo loop restarted")
 
 
 if __name__ == "__main__":

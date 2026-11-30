@@ -24,17 +24,22 @@ pub const NUM_STRIPS: usize = 4;
 /// pipe and one back up. What a strip shows is up to the frames it is sent.
 pub const LEDS_PER_STRIP: usize = 288;
 pub const LED_PORT: u16 = 5002;
-/// Current allowed per output (all LEDs chained on it); frames are scaled
-/// down to fit. Each WS2812 colour channel draws ~20 mA at full brightness.
+/// Current allowed per output for the LEDs' light (all LEDs chained on it);
+/// frames are scaled down to fit. The default lets a two-strip output run
+/// full white (about 1.45 A), so it only acts if something is wrong.
 /// A "budget N" message on the echo port changes it until the next reboot;
 /// 0 means no limit (for power tests).
-pub const DEFAULT_BUDGET_MA: u32 = 1000;
+pub const DEFAULT_BUDGET_MA: u32 = 2000;
 static BUDGET_MA: AtomicU32 = AtomicU32::new(DEFAULT_BUDGET_MA);
 
 pub fn set_budget_ma(ma: u32) {
     BUDGET_MA.store(ma, Ordering::Relaxed);
 }
-const MA_PER_CHANNEL: u32 = 20;
+/// Light current of one colour channel at full brightness, in microamps.
+/// Measured on the pipes' 12 V strips: 864 LEDs at white 74/255 drew 1.25 A
+/// above idle, about 5 mA per LED at full white. (Not counted: about 1.2 mA
+/// per LED drawn even when dark.) 5 V WS2812B draw about 20 mA per channel.
+const UA_PER_CHANNEL: u32 = 1_700;
 /// Where each colour goes in the bytes sent per LED: [red, green, blue]
 /// positions. Standard WS2812B take GRB ([1, 0, 2]); the strips in the
 /// pipes take RGB.
@@ -176,7 +181,7 @@ impl Strip {
 fn prepare(rgb: &[u8], grb: &mut [u8; LEDS_PER_STRIP * 3]) {
     let total: u32 = rgb.iter().map(|&c| c as u32).sum();
     let budget_ma = BUDGET_MA.load(Ordering::Relaxed);
-    let budget = budget_ma.saturating_mul(255) / MA_PER_CHANNEL;
+    let budget = budget_ma.saturating_mul(1000).saturating_mul(255) / UA_PER_CHANNEL;
     let scale = |c: u8| {
         if budget_ma != 0 && total > budget {
             (c as u32 * budget / total) as u8
