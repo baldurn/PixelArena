@@ -22,7 +22,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::overlay;
@@ -62,6 +62,9 @@ pub struct Simulator {
     pub on_mute: Option<Box<dyn Fn(bool)>>,
     /// Start muted; M in the window switches
     pub muted: bool,
+    /// Changes the volume by this many percent; returns the new volume.
+    /// None if there is no sound. + and - in the window.
+    pub on_volume: Option<Box<dyn Fn(i32) -> u32>>,
 }
 
 pub type InputHandler = Box<dyn Fn(u8, &'static str, bool)>;
@@ -240,6 +243,7 @@ impl Simulator {
             info: Vec::new(),
             show_info: true,
             muted: self.muted,
+            volume_shown: None,
             info_checked: None,
         };
         event_loop.run_app(&mut app).map_err(|e| format!("window: {e}"))?;
@@ -288,6 +292,8 @@ struct App<'a> {
     info: Vec<String>,
     show_info: bool,
     muted: bool,
+    /// The volume just set and when, shown briefly
+    volume_shown: Option<(u32, Instant)>,
     info_checked: Option<Instant>,
 }
 
@@ -305,6 +311,10 @@ impl App<'_> {
 
     /// Runs at twice the display's frame rate: held keys, spinning, new frames
     fn on_tick(&mut self) {
+        if self.volume_shown.is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(2)) {
+            self.volume_shown = None;
+            self.redraw = true;
+        }
         // The address can change (DHCP), so look again now and then
         if self.info_checked.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
             self.info_checked = Some(Instant::now());
@@ -358,6 +368,9 @@ impl App<'_> {
         if self.muted {
             lines.push("Sound off (M to turn on)".into());
         }
+        if let Some((volume, _)) = self.volume_shown {
+            lines.push(format!("Volume {volume} %"));
+        }
         overlay::draw(&mut buffer, w, h, &lines);
         let rendered = Instant::now();
         buffer.present().map_err(|e| format!("showing the window: {e}"))?;
@@ -395,7 +408,7 @@ impl ApplicationHandler for App<'_> {
             ((sim.width_cm * ppc).round(), (sim.height_cm * ppc).round())
         };
         let title = format!(
-            "LED display: {} chains x {} LEDs, {} x {} cm  |  V: flat/3D view, F: fullscreen, M: sound, I: address, \
+            "LED display: {} chains x {} LEDs, {} x {} cm  |  V: flat/3D view, F: fullscreen, M: sound, +/-: volume, I: address, \
              players: arrows+Enter and WASD+Space, 3D: drag to orbit, scroll to zoom, R: spin",
             sim.chains, sim.leds, sim.width_cm, sim.height_cm
         );
@@ -439,6 +452,30 @@ impl ApplicationHandler for App<'_> {
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
                 let pressed = event.state == ElementState::Pressed;
+                // Volume: by the character, as + and - sit in different places
+                // on different layouts; held down, it keeps changing
+                let step = match (&event.logical_key, code) {
+                    (_, KeyCode::NumpadAdd) => 10,
+                    (_, KeyCode::NumpadSubtract) => -10,
+                    (Key::Character(c), _) if c == "+" || c == "=" => 10,
+                    (Key::Character(c), _) if c == "-" => -10,
+                    _ => 0,
+                };
+                if step != 0 {
+                    if let (true, Some(on_volume)) = (pressed, &self.sim.on_volume) {
+                        let volume = on_volume(step);
+                        // Turning it up means wanting to hear it
+                        if step > 0 && self.muted {
+                            self.muted = false;
+                            if let Some(on_mute) = &self.sim.on_mute {
+                                on_mute(false);
+                            }
+                        }
+                        self.volume_shown = Some((volume, Instant::now()));
+                        self.redraw = true;
+                    }
+                    return;
+                }
                 if let Some((player, button)) = player_key(code) {
                     // Only changes go to the game: no key repeat
                     let changed = if pressed { self.keys_down.insert(code) } else { self.keys_down.remove(&code) };
@@ -538,7 +575,7 @@ mod tests {
     fn glow() {
         let sim = Simulator {
             chains: 12, leds: 144, width_cm: 240.0, height_cm: 100.0, led_scale: 4.0, pipe_cm: None,
-            cylinder: false, view3d: false, fullscreen: false, port: 8080, ddp_port: None, fps: 40.0, on_input: None, on_mute: None, muted: false,
+            cylinder: false, view3d: false, fullscreen: false, port: 8080, ddp_port: None, fps: 40.0, on_input: None, on_mute: None, muted: false, on_volume: None,
             frame: Arc::new(Mutex::new(None)), failed: Arc::new(AtomicBool::new(false)),
         };
         let fit = sim.fit(1200, 500);

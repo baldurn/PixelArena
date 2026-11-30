@@ -256,6 +256,7 @@ impl Server {
 
     fn audio_info(&self) -> Value {
         json!({"enabled": self.audio_enabled(), "muted": self.audio.as_ref().is_some_and(|a| a.muted()),
+               "volume": self.audio.as_ref().map(|a| a.volume()),
                "sample_rate": SAMPLE_RATE,
                "max_clip_seconds": MAX_CLIP_SECONDS, "waves": WAVES})
     }

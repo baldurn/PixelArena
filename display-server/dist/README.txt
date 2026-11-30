@@ -23,6 +23,7 @@ In the simulator window
    Player 2: W A S D to move, Space to fire
    F: fullscreen, Esc: leave fullscreen, V: flat / 3D view
    M: sound off / on (or start with --mute)
+   + / -: volume up / down in steps of 10 % (or start with --volume 50)
    I: hide the address text, drag: orbit (3D), scroll: zoom, R: spin
 
 WLED and xLights can drive the simulator too: send DDP to this computer's

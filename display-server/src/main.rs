@@ -104,6 +104,9 @@ struct Args {
     /// Start with the sound off; M in the simulator window switches
     #[arg(long)]
     mute: bool,
+    /// Volume in percent, 0-100; + and - in the simulator window change it
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(0..=100))]
+    volume: u32,
     /// Do not send the sound to the LED controllers' speakers
     #[arg(long)]
     no_controller_audio: bool,
@@ -207,6 +210,7 @@ fn main() {
             fullscreen: a.fullscreen,
             muted: a.mute,
             on_mute: None,
+            on_volume: None,
             port: a.port,
             ddp_port: (a.ddp_port != 0).then_some(a.ddp_port),
             fps,
@@ -306,8 +310,9 @@ fn main() {
             Err(e) => eprintln!("display-server: sound to controllers: {e}"),
         }
     }
-    if let (Some(audio), true) = (&audio, a.mute) {
-        audio.set_muted(true);
+    if let Some(audio) = &audio {
+        audio.set_muted(a.mute);
+        audio.set_volume(a.volume as i32);
     }
 
     let physical = match &simulator {
@@ -343,9 +348,15 @@ fn main() {
     let input_server = server.clone();
     sim.on_input = Some(Box::new(move |player, button, pressed| input_server.input(player, button, pressed)));
     if let Some(audio) = server.audio.clone() {
+        let mute_audio = audio.clone();
         sim.on_mute = Some(Box::new(move |muted| {
-            audio.set_muted(muted);
+            mute_audio.set_muted(muted);
             println!("sound {}", if muted { "off" } else { "on" });
+        }));
+        sim.on_volume = Some(Box::new(move |step| {
+            let volume = audio.set_volume(audio.volume() as i32 + step);
+            println!("volume {volume} %");
+            volume
         }));
     } else {
         // Nothing to mute: do not claim the sound is off

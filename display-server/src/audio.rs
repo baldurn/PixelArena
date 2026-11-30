@@ -15,7 +15,7 @@
 use std::io::{Cursor, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const SAMPLE_RATE: u32 = 22050;
@@ -67,6 +67,8 @@ pub struct Audio {
     alive: AtomicBool,
     /// Silent output; sounds still run their course, so none resume late
     muted: AtomicBool,
+    /// Master volume in percent, 0-100
+    volume: AtomicU32,
     /// LED controllers that get the sound too
     controllers: Mutex<Option<Controllers>>,
 }
@@ -88,6 +90,7 @@ impl Audio {
             voices: Mutex::new(Vec::new()),
             alive: AtomicBool::new(true),
             muted: AtomicBool::new(false),
+            volume: AtomicU32::new(100),
             controllers: Mutex::new(None),
         }
     }
@@ -221,7 +224,23 @@ impl Audio {
         });
         if self.muted() {
             out.fill(0.0);
+        } else {
+            let volume = self.volume() as f32 / 100.0;
+            if volume < 1.0 {
+                out.iter_mut().for_each(|o| *o *= volume);
+            }
         }
+    }
+
+    pub fn volume(&self) -> u32 {
+        self.volume.load(Ordering::Relaxed)
+    }
+
+    /// Master volume in percent; clamped to 0-100
+    pub fn set_volume(&self, percent: i32) -> u32 {
+        let v = percent.clamp(0, 100) as u32;
+        self.volume.store(v, Ordering::Relaxed);
+        v
     }
 
     pub fn muted(&self) -> bool {
@@ -420,6 +439,16 @@ mod tests {
         audio.set_muted(false);
         audio.mix(&mut out, 1.0);
         assert_eq!(out, [300.0, 400.0], "carries on where it got to, not from the start");
+    }
+
+    #[test]
+    fn volume_scales_the_mix() {
+        let audio = audio_with(vec![1000, 2000], false);
+        assert_eq!(audio.set_volume(150), 100, "clamped");
+        assert_eq!(audio.set_volume(30), 30);
+        let mut out = [0f32; 2];
+        audio.mix(&mut out, 1.0);
+        assert_eq!(out, [300.0, 600.0]);
     }
 
     #[test]
