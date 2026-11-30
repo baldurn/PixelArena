@@ -15,3 +15,6 @@ display-server/layout.json
 
 # Packages made by display-server/dist/package.sh
 display-server/dist/out/
+
+# Python bytecode
+__pycache__/
