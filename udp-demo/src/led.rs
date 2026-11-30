@@ -35,6 +35,26 @@ static BUDGET_MA: AtomicU32 = AtomicU32::new(DEFAULT_BUDGET_MA);
 pub fn set_budget_ma(ma: u32) {
     BUDGET_MA.store(ma, Ordering::Relaxed);
 }
+
+/// Current allowed for the whole supply: every output's light plus the idle
+/// current (IDLE_UA_PER_LED for every LED this controller can drive, and the
+/// controller itself). A frame that would draw more is dimmed as a whole when
+/// it is shown. "total N" on the echo port changes it until the next reboot;
+/// 0 means no limit.
+pub const DEFAULT_TOTAL_MA: u32 = 6000;
+static TOTAL_MA: AtomicU32 = AtomicU32::new(DEFAULT_TOTAL_MA);
+/// Measured on the pipes' 12 V strips: 1.22 A with every LED dark
+const IDLE_UA_PER_LED: u64 = 1_200;
+const CONTROLLER_UA: u64 = 200_000;
+
+pub fn set_total_ma(ma: u32) {
+    TOTAL_MA.store(ma, Ordering::Relaxed);
+}
+
+/// Light current in microamps for a sum of channel values (0-255 each)
+fn light_ua(channel_sum: u32) -> u64 {
+    channel_sum as u64 * UA_PER_CHANNEL as u64 / 255
+}
 /// Light current of one colour channel at full brightness, in microamps.
 /// Measured on the pipes' 12 V strips: 864 LEDs at white 74/255 drew 1.25 A
 /// above idle, about 5 mA per LED at full white. (Not counted: about 1.2 mA
@@ -63,6 +83,8 @@ pub struct LedStats {
     pub bad_packets: AtomicU32,
     /// Transmissions that did not finish in time; the strip was reset
     pub stalls: AtomicU32,
+    /// Frames dimmed to stay within the total current limit
+    pub limited: AtomicU32,
     /// Microseconds from sync packet received to the first strip started
     pub last_latency_us: AtomicU32,
     pub max_latency_us: AtomicU32,
@@ -80,6 +102,7 @@ pub static STATS: LedStats = LedStats {
     missed: AtomicU32::new(0),
     bad_packets: AtomicU32::new(0),
     stalls: AtomicU32::new(0),
+    limited: AtomicU32::new(0),
     last_latency_us: AtomicU32::new(0),
     max_latency_us: AtomicU32::new(0),
     last_skew_us: AtomicU32::new(0),
@@ -103,6 +126,10 @@ struct Strip {
     /// thread waits for transmission to finish before reading more packets.
     pending: [u8; LEDS_PER_STRIP * 3],
     pending_id: Option<u16>,
+    /// Sum of the channel values in `pending`, for the power limits
+    pending_sum: u32,
+    /// The same for what the strip is showing now
+    shown_sum: u32,
 }
 
 /// One RMT symbol: high for `high` ticks, then low for `low` ticks.
@@ -142,6 +169,8 @@ impl Strip {
             encoder,
             pending: [0; LEDS_PER_STRIP * 3],
             pending_id: None,
+            pending_sum: 0,
+            shown_sum: 0,
         })
     }
 
@@ -177,8 +206,9 @@ impl Strip {
     }
 }
 
-/// Converts RGB triplets to wire order, scaling to stay within the power budget.
-fn prepare(rgb: &[u8], grb: &mut [u8; LEDS_PER_STRIP * 3]) {
+/// Converts RGB triplets to wire order, scaling to stay within the power
+/// budget of one output. Returns the sum of the channel values written.
+fn prepare(rgb: &[u8], grb: &mut [u8; LEDS_PER_STRIP * 3]) -> u32 {
     let total: u32 = rgb.iter().map(|&c| c as u32).sum();
     let budget_ma = BUDGET_MA.load(Ordering::Relaxed);
     let budget = budget_ma.saturating_mul(1000).saturating_mul(255) / UA_PER_CHANNEL;
@@ -190,11 +220,48 @@ fn prepare(rgb: &[u8], grb: &mut [u8; LEDS_PER_STRIP * 3]) {
         }
     };
     grb.fill(0);
+    let mut sum = 0;
     for (out, px) in grb.chunks_exact_mut(3).zip(rgb.chunks_exact(3)) {
         for (colour, &at) in WIRE_ORDER.iter().enumerate() {
             out[at] = scale(px[colour]);
+            sum += out[at] as u32;
         }
     }
+    sum
+}
+
+/// Dims the strips about to show frame `id` so the whole supply stays within
+/// TOTAL_MA. Strips not in this frame keep showing what they show; their
+/// current counts but cannot change.
+fn limit_total(strips: &mut [Strip], id: u16) {
+    let total_ma = TOTAL_MA.load(Ordering::Relaxed);
+    if total_ma == 0 {
+        return;
+    }
+    let idle = CONTROLLER_UA + IDLE_UA_PER_LED * (NUM_STRIPS * LEDS_PER_STRIP) as u64;
+    let allowed = (total_ma as u64 * 1000).saturating_sub(idle);
+    let (mut pending, mut others) = (0u64, 0u64);
+    for s in strips.iter() {
+        if s.pending_id == Some(id) {
+            pending += light_ua(s.pending_sum);
+        } else {
+            others += light_ua(s.shown_sum);
+        }
+    }
+    if pending == 0 || pending + others <= allowed {
+        return;
+    }
+    // Fixed point, so dimming ~3500 bytes is quick
+    let factor = (allowed.saturating_sub(others) * 65536 / pending) as u32;
+    for s in strips.iter_mut().filter(|s| s.pending_id == Some(id)) {
+        let mut sum = 0;
+        for b in s.pending.iter_mut() {
+            *b = ((*b as u32 * factor) >> 16) as u8;
+            sum += *b as u32;
+        }
+        s.pending_sum = sum;
+    }
+    STATS.limited.fetch_add(1, Ordering::Relaxed);
 }
 
 fn now_us() -> i64 {
@@ -229,7 +296,7 @@ pub fn run(
     let gpios: Vec<_> = pins.iter().map(|p| p.pin()).collect();
     info!(
         "LED: {NUM_STRIPS} strips x {LEDS_PER_STRIP} LEDs on GPIO {gpios:?}, UDP port {LED_PORT}, \
-         budget {DEFAULT_BUDGET_MA} mA per output"
+         budget {DEFAULT_BUDGET_MA} mA per output, {DEFAULT_TOTAL_MA} mA in total"
     );
 
     let mut buf = [0u8; 1500];
@@ -240,6 +307,7 @@ pub fn run(
 
         if len >= 6 && &pkt[..4] == SYNC_MAGIC {
             let id = u16::from_be_bytes([pkt[4], pkt[5]]);
+            limit_total(&mut strips, id);
             let mut first_start = None;
             let mut last_start = 0;
             for strip in strips.iter_mut().filter(|s| s.pending_id == Some(id)) {
@@ -249,6 +317,7 @@ pub fn run(
                     strip.wait_or_reset();
                     continue;
                 }
+                strip.shown_sum = strip.pending_sum;
                 first_start.get_or_insert(t);
                 last_start = t;
             }
@@ -280,7 +349,7 @@ pub fn run(
                 continue;
             }
             let strip = &mut strips[index];
-            prepare(&pkt[FRAME_HEADER..FRAME_HEADER + count * 3], &mut strip.pending);
+            strip.pending_sum = prepare(&pkt[FRAME_HEADER..FRAME_HEADER + count * 3], &mut strip.pending);
             strip.pending_id = Some(id);
             STATS.frames.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -293,16 +362,18 @@ pub fn stats_summary() -> String {
     let stopped = STOPPED.lock().map(|s| s.clone()).unwrap_or_default();
     let stopped = stopped.map_or(String::new(), |e| format!(" STOPPED: {e}"));
     format!(
-        "led frames {} shown {} missed {} bad {} stalls {} latency {}us max {}us skew {}us max {}us budget {}mA",
+        "led frames {} shown {} missed {} bad {} stalls {} limited {} latency {}us max {}us skew {}us max {}us budget {}mA total {}mA",
         STATS.frames.load(Ordering::Relaxed),
         STATS.shown.load(Ordering::Relaxed),
         STATS.missed.load(Ordering::Relaxed),
         STATS.bad_packets.load(Ordering::Relaxed),
         STATS.stalls.load(Ordering::Relaxed),
+        STATS.limited.load(Ordering::Relaxed),
         STATS.last_latency_us.load(Ordering::Relaxed),
         STATS.max_latency_us.load(Ordering::Relaxed),
         STATS.last_skew_us.load(Ordering::Relaxed),
         STATS.max_skew_us.load(Ordering::Relaxed),
         BUDGET_MA.load(Ordering::Relaxed),
+        TOTAL_MA.load(Ordering::Relaxed),
     ) + &stopped
 }

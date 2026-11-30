@@ -102,7 +102,18 @@ fn main() -> anyhow::Result<()> {
         match socket.recv_from(&mut buf) {
             Ok((len, from)) => {
                 let msg = String::from_utf8_lossy(&buf[..len]).into_owned();
-                if let Some(arg) = msg.trim().strip_prefix("budget ") {
+                if let Some(arg) = msg.trim().strip_prefix("total ") {
+                    // Power limit for the whole supply in mA, 0 = none; until the next reboot
+                    let reply = match arg.trim().parse::<u32>() {
+                        Ok(ma) => {
+                            led::set_total_ma(ma);
+                            warn!("LED total power limit set to {ma} mA by {from}");
+                            format!("total {ma} mA")
+                        }
+                        Err(_) => "total: expected mA for the whole supply, 0 for no limit".to_string(),
+                    };
+                    socket.send_to(reply.as_bytes(), from)?;
+                } else if let Some(arg) = msg.trim().strip_prefix("budget ") {
                     // Power limit per output in mA, 0 = none; until the next reboot
                     let reply = match arg.trim().parse::<u32>() {
                         Ok(ma) => {

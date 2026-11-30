@@ -13,8 +13,9 @@ and measure:
 
 The controllers' heartbeats are watched throughout; if one resets or goes
 silent (typical when the supply collapses) the LEDs go dark at once and the
-step is reported. The firmware's 1 A per output limit is lifted for the test
-and put back afterwards (it also comes back on any reboot).
+step is reported. The firmware's power limits (per output, and for the whole
+supply) are lifted for the test and put back afterwards (a reboot also
+restores them).
 
   power_test.py --max-amps 10                      steps up to 10 A in total
   power_test.py --max-amps 20 --steps 8 --hold 30
@@ -34,11 +35,12 @@ from websockets.sync.client import connect
 ECHO_PORT = 5000
 HEARTBEAT_PORT = 5001
 OUTPUTS_PER_CONTROLLER = 4
-DEFAULT_BUDGET_MA = 2000  # firmware default; restored if the old one is unknown
+# Firmware defaults, restored if the old limits are unknown: per output, and in total
+DEFAULTS = {"budget": 2000, "total": 6000}
 
 
 def find_controllers(seconds=3):
-    """{ip: its current budget in mA, or None}, sorted by address"""
+    """{ip: {"budget": mA, "total": mA} as its heartbeat reports them}, sorted by address"""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", HEARTBEAT_PORT))
@@ -49,31 +51,32 @@ def find_controllers(seconds=3):
         try:
             data, (ip, _) = s.recvfrom(1500)
             words = data.decode(errors="replace").split()
-            budget = None
-            if "budget" in words:
+            limits = {}
+            for name in DEFAULTS:
                 try:
-                    budget = int(words[words.index("budget") + 1].removesuffix("mA"))
+                    limits[name] = int(words[words.index(name) + 1].removesuffix("mA"))
                 except (ValueError, IndexError):
                     pass
-            found[ip] = budget
+            found[ip] = limits
         except socket.timeout:
             pass
     s.close()
     return dict(sorted(found.items(), key=lambda kv: tuple(int(p) for p in kv[0].split("."))))
 
 
-def set_budget(ip, ma):
+def set_limit(ip, name, ma):
+    """name: "budget" (per output) or "total" (whole supply); 0 = no limit"""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(1)
     for _ in range(3):
-        s.sendto(f"budget {ma}".encode(), (ip, ECHO_PORT))
+        s.sendto(f"{name} {ma}".encode(), (ip, ECHO_PORT))
         try:
             reply, _ = s.recvfrom(200)
-            if reply.startswith(b"budget"):
+            if reply.startswith(name.encode()):
                 return reply.decode()
         except socket.timeout:
             pass
-    raise RuntimeError(f"{ip} did not answer the budget command (firmware older than 0.5.0?)")
+    raise RuntimeError(f"{ip} did not answer the {name} command (firmware too old?)")
 
 
 class Watch(threading.Thread):
@@ -121,8 +124,8 @@ def main():
     ap.add_argument("--server", default="localhost:8080")
     a = ap.parse_args()
 
-    budgets = find_controllers()
-    controllers = list(budgets)
+    limits = find_controllers()
+    controllers = list(limits)
     if not controllers:
         raise SystemExit("no controllers found (no heartbeats on UDP 5001)")
     per_output = [int(n) for n in a.leds_per_output.split(",")]
@@ -144,7 +147,8 @@ def main():
     watch.start()
     try:
         for ip in controllers:
-            print(f"{ip}: {set_budget(ip, 0)} (no limit for the test)")
+            for name in DEFAULTS:
+                print(f"{ip}: {set_limit(ip, name, 0)} (no limit for the test)")
         with connect(f"ws://{a.server}/ws") as ws:
             w = json.loads(ws.recv())
             W, H = w["display"]["width"], w["display"]["height"]
@@ -186,11 +190,12 @@ def main():
             show(0, 1)
     finally:
         for ip in controllers:
-            before = budgets.get(ip) if budgets.get(ip) is not None else DEFAULT_BUDGET_MA
-            try:
-                print(f"{ip}: {set_budget(ip, before)} again")
-            except Exception as e:
-                print(f"{ip}: could not restore the budget ({e}); a reboot restores the default")
+            for name, default in DEFAULTS.items():
+                before = limits[ip].get(name, default)
+                try:
+                    print(f"{ip}: {set_limit(ip, name, before)} again")
+                except Exception as e:
+                    print(f"{ip}: could not restore the {name} limit ({e}); a reboot restores the default")
         subprocess.run(["systemctl", "--user", "start", "demo-cycle"], check=False)
         print("demo loop restarted")
 
