@@ -72,6 +72,9 @@ fn main() -> anyhow::Result<()> {
         .spawn(move || {
             if let Err(e) = led::run(led_pins, led_socket, led_ready) {
                 warn!("LED thread exited: {e:#}");
+                if let Ok(mut stopped) = led::STOPPED.lock() {
+                    *stopped = Some(format!("{e:#}"));
+                }
             }
         })?;
 
@@ -99,7 +102,18 @@ fn main() -> anyhow::Result<()> {
         match socket.recv_from(&mut buf) {
             Ok((len, from)) => {
                 let msg = String::from_utf8_lossy(&buf[..len]).into_owned();
-                if msg.trim() == "check" {
+                if let Some(arg) = msg.trim().strip_prefix("budget ") {
+                    // Power limit per output in mA, 0 = none; until the next reboot
+                    let reply = match arg.trim().parse::<u32>() {
+                        Ok(ma) => {
+                            led::set_budget_ma(ma);
+                            warn!("LED power budget set to {ma} mA per output by {from}");
+                            format!("budget {ma} mA per output")
+                        }
+                        Err(_) => "budget: expected mA per output, 0 for no limit".to_string(),
+                    };
+                    socket.send_to(reply.as_bytes(), from)?;
+                } else if msg.trim() == "check" {
                     socket.send_to(b"checking for firmware update", from)?;
                     info!("OTA check requested by {from}");
                     ota::check_logged(server);

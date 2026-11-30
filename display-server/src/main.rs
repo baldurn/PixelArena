@@ -105,8 +105,9 @@ struct Args {
     #[arg(long)]
     mute: bool,
     /// Also drive the real LEDs while simulating: the segments from --config,
-    /// else the controllers found by their heartbeats, one strip per pipe
-    /// with LED 0 at the bottom
+    /// else the controllers found by their heartbeats, one output per pipe:
+    /// LED 0 at the top running down, and a second strip chained after it
+    /// running back up, mirrored
     #[arg(long, help_heading = "Simulation")]
     with_leds: bool,
 }

@@ -8,6 +8,8 @@ use serde::Deserialize;
 
 // Firmware limits, see udp-demo/src/led.rs
 pub const LEDS_PER_STRIP: usize = 144;
+/// LEDs one controller output drives: two strips chained (firmware 0.5.0)
+pub const LEDS_PER_OUTPUT: usize = 288;
 pub const STRIPS_PER_CONTROLLER: u8 = 4;
 pub const LED_PORT: u16 = 5002;
 const HEARTBEAT_PORT: u16 = 5001;
@@ -72,12 +74,12 @@ impl Layout {
                         seg.controller, seg.strip
                     ));
                 }
-                if i >= LEDS_PER_STRIP {
+                if i >= LEDS_PER_OUTPUT {
                     return Err(format!(
                         "segment {}/{}: runs past LED {}",
                         seg.controller,
                         seg.strip,
-                        LEDS_PER_STRIP - 1
+                        LEDS_PER_OUTPUT - 1
                     ));
                 }
                 if leds.len() <= i {
@@ -137,26 +139,33 @@ impl Layout {
     }
 }
 
-/// One pipe per strip for a display of `columns` pipes of `leds` LEDs: the
-/// controllers' strips in order (controller by address, then strip 0-3) fill
-/// columns 0, 1, 2, ..., each strip running up its pipe from LED 0 at the
-/// bottom. Strips beyond the last column are left out.
+/// One pipe per controller output for a display of `columns` pipes of `leds`
+/// LEDs: the controllers' outputs in order (controller by address, then
+/// output 0-3) fill columns 0, 1, 2, ... Each output's chain runs down its
+/// pipe from LED 0 at the top; a second strip chained after it runs back up
+/// and shows the same column, mirrored, so both show the same picture.
+/// Outputs beyond the last column are left out.
 pub fn strip_per_column(controllers: &[Ipv4Addr], columns: usize, leds: usize) -> Vec<Segment> {
     let mut sorted = controllers.to_vec();
     sorted.sort();
+    let length = leds.min(LEDS_PER_STRIP);
     sorted
         .iter()
         .flat_map(|&controller| (0..STRIPS_PER_CONTROLLER).map(move |strip| (controller, strip)))
         .take(columns)
         .enumerate()
-        .map(|(x, (controller, strip))| Segment {
-            controller,
-            strip,
-            x: x as i64,
-            y: leds as i64 - 1,
-            direction: Direction::Up,
-            length: leds.min(LEDS_PER_STRIP),
-            start: 0,
+        .flat_map(|(x, (controller, strip))| {
+            let down = Segment { controller, strip, x: x as i64, y: 0, direction: Direction::Down, length, start: 0 };
+            let up = Segment {
+                controller,
+                strip,
+                x: x as i64,
+                y: length as i64 - 1,
+                direction: Direction::Up,
+                length,
+                start: length,
+            };
+            [down, up]
         })
         .collect()
 }
@@ -183,22 +192,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_pipe_per_strip() {
+    fn one_pipe_per_output_with_mirrored_strip() {
         let a = Ipv4Addr::new(192, 168, 50, 250);
         let b = Ipv4Addr::new(192, 168, 50, 12);
-        // Sorted by address: b's strips first, then a's; only 6 columns
+        // Sorted by address: b's outputs first, then a's; only 6 columns
         let segs = strip_per_column(&[a, b], 6, 144);
-        let got: Vec<_> = segs.iter().map(|s| (s.controller, s.strip, s.x, s.y, s.direction)).collect();
-        assert_eq!(got.len(), 6);
-        assert_eq!(got[0], (b, 0, 0, 143, Direction::Up));
-        assert_eq!(got[3], (b, 3, 3, 143, Direction::Up));
-        assert_eq!(got[4], (a, 0, 4, 143, Direction::Up));
-        // Fits the canvas: LED 0 bottom row, LED 143 top row
+        let got: Vec<_> = segs.iter().map(|s| (s.controller, s.strip, s.x, s.y, s.direction, s.start)).collect();
+        assert_eq!(got.len(), 12, "two segments per output");
+        assert_eq!(got[0], (b, 0, 0, 0, Direction::Down, 0));
+        assert_eq!(got[1], (b, 0, 0, 143, Direction::Up, 144));
+        assert_eq!(got[8], (a, 0, 4, 0, Direction::Down, 0));
+
         let layout = Layout::new(60, 144, &segs).unwrap();
+        // Pixel (x, y) is coloured (x, y, 0)
         let frame: Vec<u8> = (0..60 * 144).flat_map(|p| [(p % 60) as u8, (p / 60) as u8, 0]).collect();
         let packets = layout.packets(&frame, 1);
-        let (_, first) = packets.iter().find(|(c, p)| *c == b && p[6] == 0).unwrap();
-        assert_eq!(&first[10..13], &[0, 143, 0], "LED 0 shows column 0, bottom row");
-        assert_eq!(&first[10 + 143 * 3..10 + 144 * 3], &[0, 0, 0], "LED 143 shows the top row");
+        let (_, p) = packets.iter().find(|(c, p)| *c == b && p[6] == 1).unwrap();
+        assert_eq!(u16::from_be_bytes([p[8], p[9]]), 288, "the whole chain");
+        let led = |i: usize| &p[10 + i * 3..10 + i * 3 + 3];
+        assert_eq!(led(0), [1, 0, 0], "LED 0: column 1, top row");
+        assert_eq!(led(143), [1, 143, 0], "LED 143: bottom row");
+        assert_eq!(led(144), [1, 143, 0], "LED 144 mirrors LED 143: bottom row");
+        assert_eq!(led(287), [1, 0, 0], "LED 287 mirrors LED 0: top row");
+        for k in 0..144 {
+            assert_eq!(led(144 + k), led(143 - k));
+        }
     }
 }

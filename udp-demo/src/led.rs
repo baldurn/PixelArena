@@ -4,7 +4,7 @@
 //!   frame: "LEDF" | frame_id: u16 | strip: u8 | 0: u8 | count: u16 | count * (r, g, b)
 //!   sync:  "LEDS" | frame_id: u16
 //!
-//! A frame is converted to wire order (GRB) and power-limited as soon as it
+//! A frame is converted to wire order and power-limited as soon as it
 //! arrives, but only shown when a sync with the same frame_id arrives. On sync,
 //! every strip holding that frame_id starts transmitting at once; strips that
 //! did not receive it keep their current picture. Sync is normally broadcast so
@@ -13,18 +13,32 @@
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 
 use esp_idf_svc::hal::gpio::{AnyOutputPin, Pin};
 use esp_idf_svc::sys::{self, esp, esp_timer_get_time, EspError};
 use log::{info, warn};
 
 pub const NUM_STRIPS: usize = 4;
-pub const LEDS_PER_STRIP: usize = 144;
+/// LEDs one output can drive: two 144-LED strips chained, e.g. one down a
+/// pipe and one back up. What a strip shows is up to the frames it is sent.
+pub const LEDS_PER_STRIP: usize = 288;
 pub const LED_PORT: u16 = 5002;
-/// Current allowed per strip; frames are scaled down to fit.
-/// Each WS2812 colour channel draws ~20 mA at full brightness.
-const POWER_BUDGET_MA: u32 = 1000;
+/// Current allowed per output (all LEDs chained on it); frames are scaled
+/// down to fit. Each WS2812 colour channel draws ~20 mA at full brightness.
+/// A "budget N" message on the echo port changes it until the next reboot;
+/// 0 means no limit (for power tests).
+pub const DEFAULT_BUDGET_MA: u32 = 1000;
+static BUDGET_MA: AtomicU32 = AtomicU32::new(DEFAULT_BUDGET_MA);
+
+pub fn set_budget_ma(ma: u32) {
+    BUDGET_MA.store(ma, Ordering::Relaxed);
+}
 const MA_PER_CHANNEL: u32 = 20;
+/// Where each colour goes in the bytes sent per LED: [red, green, blue]
+/// positions. Standard WS2812B take GRB ([1, 0, 2]); the strips in the
+/// pipes take RGB.
+const WIRE_ORDER: [usize; 3] = [0, 1, 2];
 /// RMT memory per channel. The ESP32 has 512 symbols shared by all channels;
 /// 128 leaves the refill ISR 80 us of slack per half block.
 const RMT_SYMBOLS_PER_CHANNEL: usize = 512 / NUM_STRIPS;
@@ -42,6 +56,8 @@ pub struct LedStats {
     /// Syncs that matched no pending frame
     pub missed: AtomicU32,
     pub bad_packets: AtomicU32,
+    /// Transmissions that did not finish in time; the strip was reset
+    pub stalls: AtomicU32,
     /// Microseconds from sync packet received to the first strip started
     pub last_latency_us: AtomicU32,
     pub max_latency_us: AtomicU32,
@@ -50,11 +66,15 @@ pub struct LedStats {
     pub max_skew_us: AtomicU32,
 }
 
+/// Why the LED thread stopped, if it did; reported in the heartbeat
+pub static STOPPED: Mutex<Option<String>> = Mutex::new(None);
+
 pub static STATS: LedStats = LedStats {
     frames: AtomicU32::new(0),
     shown: AtomicU32::new(0),
     missed: AtomicU32::new(0),
     bad_packets: AtomicU32::new(0),
+    stalls: AtomicU32::new(0),
     last_latency_us: AtomicU32::new(0),
     max_latency_us: AtomicU32::new(0),
     last_skew_us: AtomicU32::new(0),
@@ -74,7 +94,7 @@ fn record(last: &AtomicU32, max: &AtomicU32, value: u32) {
 struct Strip {
     channel: sys::rmt_channel_handle_t,
     encoder: sys::rmt_encoder_handle_t,
-    /// Next picture, in GRB wire order. Also the transmit buffer: the LED
+    /// Next picture, in wire order. Also the transmit buffer: the LED
     /// thread waits for transmission to finish before reading more packets.
     pending: [u8; LEDS_PER_STRIP * 3],
     pending_id: Option<u16>,
@@ -137,14 +157,28 @@ impl Strip {
     fn wait(&mut self) -> Result<(), EspError> {
         unsafe { esp!(sys::rmt_tx_wait_all_done(self.channel, 100)) }
     }
+
+    /// Waits for the transmission; a stuck one is abandoned and the channel
+    /// reset, so one stall cannot stop the LEDs for good
+    fn wait_or_reset(&mut self) {
+        if let Err(e) = self.wait() {
+            STATS.stalls.fetch_add(1, Ordering::Relaxed);
+            warn!("LED: transmission stalled ({e}), resetting the channel");
+            unsafe {
+                let _ = esp!(sys::rmt_disable(self.channel));
+                let _ = esp!(sys::rmt_enable(self.channel));
+            }
+        }
+    }
 }
 
-/// Converts RGB triplets to GRB wire order, scaling to stay within the power budget.
+/// Converts RGB triplets to wire order, scaling to stay within the power budget.
 fn prepare(rgb: &[u8], grb: &mut [u8; LEDS_PER_STRIP * 3]) {
     let total: u32 = rgb.iter().map(|&c| c as u32).sum();
-    let budget = POWER_BUDGET_MA * 255 / MA_PER_CHANNEL;
+    let budget_ma = BUDGET_MA.load(Ordering::Relaxed);
+    let budget = budget_ma.saturating_mul(255) / MA_PER_CHANNEL;
     let scale = |c: u8| {
-        if total > budget {
+        if budget_ma != 0 && total > budget {
             (c as u32 * budget / total) as u8
         } else {
             c
@@ -152,9 +186,9 @@ fn prepare(rgb: &[u8], grb: &mut [u8; LEDS_PER_STRIP * 3]) {
     };
     grb.fill(0);
     for (out, px) in grb.chunks_exact_mut(3).zip(rgb.chunks_exact(3)) {
-        out[0] = scale(px[1]);
-        out[1] = scale(px[0]);
-        out[2] = scale(px[2]);
+        for (colour, &at) in WIRE_ORDER.iter().enumerate() {
+            out[at] = scale(px[colour]);
+        }
     }
 }
 
@@ -190,7 +224,7 @@ pub fn run(
     let gpios: Vec<_> = pins.iter().map(|p| p.pin()).collect();
     info!(
         "LED: {NUM_STRIPS} strips x {LEDS_PER_STRIP} LEDs on GPIO {gpios:?}, UDP port {LED_PORT}, \
-         budget {POWER_BUDGET_MA} mA per strip"
+         budget {DEFAULT_BUDGET_MA} mA per output"
     );
 
     let mut buf = [0u8; 1500];
@@ -205,7 +239,11 @@ pub fn run(
             let mut last_start = 0;
             for strip in strips.iter_mut().filter(|s| s.pending_id == Some(id)) {
                 let t = now_us();
-                strip.start()?;
+                if let Err(e) = strip.start() {
+                    warn!("LED: transmit failed ({e})");
+                    strip.wait_or_reset();
+                    continue;
+                }
                 first_start.get_or_insert(t);
                 last_start = t;
             }
@@ -214,7 +252,7 @@ pub fn run(
                 continue;
             };
             for strip in strips.iter_mut().filter(|s| s.pending_id == Some(id)) {
-                strip.wait()?;
+                strip.wait_or_reset();
             }
             STATS.shown.fetch_add(1, Ordering::Relaxed);
             record(
@@ -247,15 +285,19 @@ pub fn run(
 }
 
 pub fn stats_summary() -> String {
+    let stopped = STOPPED.lock().map(|s| s.clone()).unwrap_or_default();
+    let stopped = stopped.map_or(String::new(), |e| format!(" STOPPED: {e}"));
     format!(
-        "led frames {} shown {} missed {} bad {} latency {}us max {}us skew {}us max {}us",
+        "led frames {} shown {} missed {} bad {} stalls {} latency {}us max {}us skew {}us max {}us budget {}mA",
         STATS.frames.load(Ordering::Relaxed),
         STATS.shown.load(Ordering::Relaxed),
         STATS.missed.load(Ordering::Relaxed),
         STATS.bad_packets.load(Ordering::Relaxed),
+        STATS.stalls.load(Ordering::Relaxed),
         STATS.last_latency_us.load(Ordering::Relaxed),
         STATS.max_latency_us.load(Ordering::Relaxed),
         STATS.last_skew_us.load(Ordering::Relaxed),
         STATS.max_skew_us.load(Ordering::Relaxed),
-    )
+        BUDGET_MA.load(Ordering::Relaxed),
+    ) + &stopped
 }

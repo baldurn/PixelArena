@@ -12,3 +12,7 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../../../../../partitions.csv"
 
 # New images boot on probation and roll back unless marked valid
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# RMT interrupts keep refilling the LED data while flash is written (OTA,
+# marking an image valid); otherwise a long transmission can stall
+CONFIG_RMT_ISR_IRAM_SAFE=y

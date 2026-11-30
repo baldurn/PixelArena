@@ -42,7 +42,7 @@ echo "firmware $BIN ($SIZE bytes)"
 scp -q -i "$KEY" udp-demo.bin "$PI:/srv/esp-fw/$BIN"
 scp -q -i "$KEY" firmware.json "$PI:/srv/esp-fw/firmware.json.tmp"
 ssh -i "$KEY" "$PI" "mv /srv/esp-fw/firmware.json.tmp /srv/esp-fw/firmware.json"
-scp -q -i "$KEY" esp_tool.py led_tool.py "$PI:~/"
+scp -q -i "$KEY" esp_tool.py led_tool.py power_test.py "$PI:~/"
 
 if [ "${1:-}" != full ]; then
   ssh -i "$KEY" "$PI" "python3 ~/esp_tool.py check && python3 ~/esp_tool.py watch --expect ${SHA:0:12} --timeout 120"
