@@ -680,13 +680,12 @@ impl Server {
             .fallback(|| async { (StatusCode::NOT_FOUND, "Not found. The protocol documentation is at /\n") })
             .with_state(self.clone());
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", self.port)).await?;
-        let target = if self.simulator.is_some() {
-            "the simulator window".to_string()
-        } else if self.layout.controllers.is_empty() {
-            "controllers none".to_string()
-        } else {
-            let list: Vec<_> = self.layout.controllers.iter().map(Ipv4Addr::to_string).collect();
-            format!("controllers {}", list.join(", "))
+        let list: Vec<_> = self.layout.controllers.iter().map(Ipv4Addr::to_string).collect();
+        let target = match (self.simulator.is_some(), list.is_empty()) {
+            (true, true) => "the simulator window".to_string(),
+            (true, false) => format!("the simulator window and controllers {}", list.join(", ")),
+            (false, true) => "controllers none".to_string(),
+            (false, false) => format!("controllers {}", list.join(", ")),
         };
         println!(
             "display {}x{} @ {} fps on {target}; docs at http://<this host>:{}/",

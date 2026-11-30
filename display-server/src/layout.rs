@@ -12,7 +12,7 @@ pub const STRIPS_PER_CONTROLLER: u8 = 4;
 pub const LED_PORT: u16 = 5002;
 const HEARTBEAT_PORT: u16 = 5001;
 
-#[derive(Deserialize, Clone, Copy, Default)]
+#[derive(Deserialize, Clone, Copy, Default, Debug, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
     #[default]
@@ -137,6 +137,30 @@ impl Layout {
     }
 }
 
+/// One pipe per strip for a display of `columns` pipes of `leds` LEDs: the
+/// controllers' strips in order (controller by address, then strip 0-3) fill
+/// columns 0, 1, 2, ..., each strip running up its pipe from LED 0 at the
+/// bottom. Strips beyond the last column are left out.
+pub fn strip_per_column(controllers: &[Ipv4Addr], columns: usize, leds: usize) -> Vec<Segment> {
+    let mut sorted = controllers.to_vec();
+    sorted.sort();
+    sorted
+        .iter()
+        .flat_map(|&controller| (0..STRIPS_PER_CONTROLLER).map(move |strip| (controller, strip)))
+        .take(columns)
+        .enumerate()
+        .map(|(x, (controller, strip))| Segment {
+            controller,
+            strip,
+            x: x as i64,
+            y: leds as i64 - 1,
+            direction: Direction::Up,
+            length: leds.min(LEDS_PER_STRIP),
+            start: 0,
+        })
+        .collect()
+}
+
 /// Controllers that send heartbeats within `wait`.
 pub fn discover(wait: Duration) -> std::io::Result<Vec<Ipv4Addr>> {
     let socket = UdpSocket::bind(("0.0.0.0", HEARTBEAT_PORT))?;
@@ -152,4 +176,29 @@ pub fn discover(wait: Duration) -> std::io::Result<Vec<Ipv4Addr>> {
     found.sort();
     found.dedup();
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_pipe_per_strip() {
+        let a = Ipv4Addr::new(192, 168, 50, 250);
+        let b = Ipv4Addr::new(192, 168, 50, 12);
+        // Sorted by address: b's strips first, then a's; only 6 columns
+        let segs = strip_per_column(&[a, b], 6, 144);
+        let got: Vec<_> = segs.iter().map(|s| (s.controller, s.strip, s.x, s.y, s.direction)).collect();
+        assert_eq!(got.len(), 6);
+        assert_eq!(got[0], (b, 0, 0, 143, Direction::Up));
+        assert_eq!(got[3], (b, 3, 3, 143, Direction::Up));
+        assert_eq!(got[4], (a, 0, 4, 143, Direction::Up));
+        // Fits the canvas: LED 0 bottom row, LED 143 top row
+        let layout = Layout::new(60, 144, &segs).unwrap();
+        let frame: Vec<u8> = (0..60 * 144).flat_map(|p| [(p % 60) as u8, (p / 60) as u8, 0]).collect();
+        let packets = layout.packets(&frame, 1);
+        let (_, first) = packets.iter().find(|(c, p)| *c == b && p[6] == 0).unwrap();
+        assert_eq!(&first[10..13], &[0, 143, 0], "LED 0 shows column 0, bottom row");
+        assert_eq!(&first[10 + 143 * 3..10 + 144 * 3], &[0, 0, 0], "LED 143 shows the top row");
+    }
 }

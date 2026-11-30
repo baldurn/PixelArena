@@ -104,6 +104,11 @@ struct Args {
     /// Start with the sound off; M in the simulator window switches
     #[arg(long)]
     mute: bool,
+    /// Also drive the real LEDs while simulating: the segments from --config,
+    /// else the controllers found by their heartbeats, one strip per pipe
+    /// with LED 0 at the bottom
+    #[arg(long, help_heading = "Simulation")]
+    with_leds: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -165,7 +170,7 @@ fn main() {
     if a.simulate.is_some() {
         prefer_wayland();
     }
-    let cfg: Config = match &a.config {
+    let mut cfg: Config = match &a.config {
         Some(path) => std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
@@ -209,7 +214,24 @@ fn main() {
 
     let layout = if let Some(sim) = &simulator {
         // Canvas column x is chain x, row y is LED y counted from the top
-        Layout::new(sim.chains, sim.leds, &[])
+        let segments = if !a.with_leds {
+            Vec::new()
+        } else if let Some(segments) = cfg.segments.take() {
+            segments
+        } else {
+            let controllers = match &cfg.controllers {
+                Some(c) => c.clone(),
+                None => layout::discover(Duration::from_secs(3)).unwrap_or_else(|e| {
+                    eprintln!("display-server: listening for controller heartbeats: {e}");
+                    Vec::new()
+                }),
+            };
+            if controllers.is_empty() {
+                eprintln!("display-server: --with-leds: no controllers found, simulating only");
+            }
+            layout::strip_per_column(&controllers, sim.chains, sim.leds)
+        };
+        Layout::new(sim.chains, sim.leds, &segments)
     } else if let Some(segments) = &cfg.segments {
         let (Some(w), Some(h)) = (cfg.width, cfg.height) else { fail("a layout with segments needs width and height") };
         Layout::new(w, h, segments)
