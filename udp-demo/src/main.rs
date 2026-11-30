@@ -8,6 +8,7 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::ota::EspOta;
 use log::{info, warn};
 
+mod audio;
 mod led;
 mod ota;
 
@@ -73,6 +74,21 @@ fn main() -> anyhow::Result<()> {
             if let Err(e) = led::run(led_pins, led_socket, led_ready) {
                 warn!("LED thread exited: {e:#}");
                 if let Ok(mut stopped) = led::STOPPED.lock() {
+                    *stopped = Some(format!("{e:#}"));
+                }
+            }
+        })?;
+
+    // Sound for the I2S amplifier (GPIO 33, 17, 5, see audio.rs); not needed
+    // for the image to count as working
+    let audio_socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, audio::AUDIO_PORT))?;
+    std::thread::Builder::new()
+        .name("audio".into())
+        .stack_size(8 * 1024)
+        .spawn(move || {
+            if let Err(e) = audio::run(audio_socket) {
+                warn!("audio thread exited: {e:#}");
+                if let Ok(mut stopped) = audio::STOPPED.lock() {
                     *stopped = Some(format!("{e:#}"));
                 }
             }
@@ -147,7 +163,7 @@ fn main() -> anyhow::Result<()> {
                 "heartbeat {heartbeat_count} uptime {}s version {VERSION} fw {} {}",
                 start.elapsed().as_secs(),
                 &fw[..fw.len().min(12)],
-                led::stats_summary()
+                led::stats_summary() + " " + &audio::summary()
             );
             if let Err(e) = socket.send_to(msg.as_bytes(), heartbeat_to) {
                 warn!("heartbeat send failed: {e}");

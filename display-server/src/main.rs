@@ -104,6 +104,9 @@ struct Args {
     /// Start with the sound off; M in the simulator window switches
     #[arg(long)]
     mute: bool,
+    /// Do not send the sound to the LED controllers' speakers
+    #[arg(long)]
+    no_controller_audio: bool,
     /// Also drive the real LEDs while simulating: the segments from --config,
     /// else the controllers found by their heartbeats, one output per pipe:
     /// LED 0 at the top running down, and a second strip chained after it
@@ -293,6 +296,16 @@ fn main() {
         },
         _ => None,
     };
+    // The LED controllers play the sound too, on their I2S amplifiers. Without
+    // a local output, a clock sets the pace.
+    let mut audio = audio;
+    if !layout.controllers.is_empty() && !a.no_controller_audio && !matches!(backend, AudioBackend::Native) {
+        let out = audio.get_or_insert_with(audio::Audio::start_clocked);
+        match out.set_controllers(&layout.controllers) {
+            Ok(()) => println!("sound also to the controllers' speakers (UDP {})", audio::CONTROLLER_AUDIO_PORT),
+            Err(e) => eprintln!("display-server: sound to controllers: {e}"),
+        }
+    }
     if let (Some(audio), true) = (&audio, a.mute) {
         audio.set_muted(true);
     }

@@ -64,8 +64,9 @@ const UA_PER_CHANNEL: u32 = 1_700;
 /// positions. Standard WS2812B take GRB ([1, 0, 2]); the strips in the
 /// pipes take RGB.
 const WIRE_ORDER: [usize; 3] = [0, 1, 2];
-/// RMT memory per channel. The ESP32 has 512 symbols shared by all channels;
-/// 128 leaves the refill ISR 80 us of slack per half block.
+/// RMT memory per channel, in whole 64-symbol blocks. The ESP32 has 8 blocks
+/// (512 symbols) for all channels; four strips get two each, which leaves the
+/// refill ISR 80 us of slack per half block.
 const RMT_SYMBOLS_PER_CHANNEL: usize = 512 / NUM_STRIPS;
 
 const LED_TASK_PRIORITY: u32 = 15;

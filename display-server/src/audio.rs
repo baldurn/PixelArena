@@ -2,7 +2,10 @@
 //!
 //! - Linux: piped to an output command (pw-cat or aplay), see `start`.
 //! - macOS and Windows: the system's own sound output through cpal, see
-//!   `start_native`. The sound card's rate is usually not SAMPLE_RATE, so the
+//!   `start_native`.
+//! - LED controllers with a speaker: each 20 ms chunk also goes to them over
+//!   UDP (`set_controllers`), alongside the pipe, or paced by the clock when
+//!   there is no local output (`start_clocked`). The sound card's rate is usually not SAMPLE_RATE, so the
 //!   mixer steps through the clips at the ratio between the two.
 //!
 //! The mixer keeps only a little sound queued in the pipe (QUEUE_TARGET), so a
@@ -10,6 +13,7 @@
 //! to block on a full pipe instead, it would run up to 64 KiB, 1.5 s, ahead.
 
 use std::io::{Cursor, Write};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -63,16 +67,91 @@ pub struct Audio {
     alive: AtomicBool,
     /// Silent output; sounds still run their course, so none resume late
     muted: AtomicBool,
+    /// LED controllers that get the sound too
+    controllers: Mutex<Option<Controllers>>,
 }
 
+/// Sends the mixed sound to the controllers' speakers, see udp-demo/src/audio.rs:
+/// "AUDS" | seq: u32 BE | samples: i16 LE, mono, SAMPLE_RATE
+struct Controllers {
+    socket: UdpSocket,
+    targets: Vec<SocketAddrV4>,
+    seq: u32,
+    packet: Vec<u8>,
+}
+
+pub const CONTROLLER_AUDIO_PORT: u16 = 5003;
+
 impl Audio {
+    fn empty() -> Self {
+        Self {
+            voices: Mutex::new(Vec::new()),
+            alive: AtomicBool::new(true),
+            muted: AtomicBool::new(false),
+            controllers: Mutex::new(None),
+        }
+    }
+
+    /// From now on the sound also goes to these controllers
+    pub fn set_controllers(&self, controllers: &[Ipv4Addr]) -> std::io::Result<()> {
+        let socket = UdpSocket::bind(("0.0.0.0", 0))?;
+        let targets = controllers.iter().map(|&ip| SocketAddrV4::new(ip, CONTROLLER_AUDIO_PORT)).collect();
+        *self.controllers.lock().unwrap() =
+            Some(Controllers { socket, targets, seq: 0, packet: Vec::with_capacity(8 + CHUNK * 2) });
+        Ok(())
+    }
+
+    /// Sends one chunk of 16-bit little-endian samples to the controllers, if any
+    fn send_to_controllers(&self, pcm: &[u8]) {
+        let mut guard = self.controllers.lock().unwrap();
+        let Some(c) = guard.as_mut() else { return };
+        c.seq = c.seq.wrapping_add(1);
+        c.packet.clear();
+        c.packet.extend_from_slice(b"AUDS");
+        c.packet.extend_from_slice(&c.seq.to_be_bytes());
+        c.packet.extend_from_slice(pcm);
+        for target in &c.targets {
+            // A controller that is down must not hold up the sound
+            let _ = c.socket.send_to(&c.packet, target);
+        }
+    }
+
+    /// Mixes in real time for the controllers alone, when there is no local
+    /// sound output to set the pace
+    pub fn start_clocked() -> Arc<Self> {
+        let audio = Arc::new(Self::empty());
+        let mixer = audio.clone();
+        std::thread::spawn(move || {
+            let mut mix = [0f32; CHUNK];
+            let mut out = Vec::with_capacity(CHUNK * 2);
+            let started = std::time::Instant::now();
+            let mut made = 0usize;
+            loop {
+                // Stay a little ahead of the clock, like the pipe's queue
+                let ahead = made as f64 / SAMPLE_RATE as f64 - started.elapsed().as_secs_f64();
+                if ahead * 2.0 * SAMPLE_RATE as f64 >= QUEUE_TARGET as f64 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                mixer.mix(&mut mix, 1.0);
+                made += CHUNK;
+                out.clear();
+                for &m in &mix {
+                    out.extend_from_slice(&(m.clamp(-32768.0, 32767.0) as i16).to_le_bytes());
+                }
+                mixer.send_to_controllers(&out);
+            }
+        });
+        audio
+    }
+
     pub fn start(command: &[String]) -> std::io::Result<Arc<Self>> {
         let mut child = Command::new(&command[0])
             .args(&command[1..])
             .stdin(Stdio::piped())
             .spawn()?;
         let mut stdin = child.stdin.take().expect("piped stdin");
-        let audio = Arc::new(Self { voices: Mutex::new(Vec::new()), alive: AtomicBool::new(true), muted: AtomicBool::new(false) });
+        let audio = Arc::new(Self::empty());
         let mixer = audio.clone();
         std::thread::spawn(move || {
             let mut mix = [0f32; CHUNK];
@@ -99,6 +178,7 @@ impl Audio {
                 for &m in &mix {
                     out.extend_from_slice(&(m.clamp(-32768.0, 32767.0) as i16).to_le_bytes());
                 }
+                mixer.send_to_controllers(&out);
                 if let Err(e) = stdin.write_all(&out).and_then(|_| stdin.flush()) {
                     eprintln!("audio output stopped: {e}");
                     mixer.alive.store(false, Ordering::Relaxed);
@@ -180,7 +260,7 @@ impl Audio {
             )
         }
 
-        let audio = Arc::new(Self { voices: Mutex::new(Vec::new()), alive: AtomicBool::new(true), muted: AtomicBool::new(false) });
+        let audio = Arc::new(Self::empty());
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let mixer = audio.clone();
         // The stream must stay in the thread that made it on some systems, so
@@ -300,7 +380,7 @@ mod tests {
     use super::*;
 
     fn audio_with(samples: Vec<i16>, looped: bool) -> Audio {
-        let audio = Audio { voices: Mutex::new(Vec::new()), alive: AtomicBool::new(true), muted: AtomicBool::new(false) };
+        let audio = Audio::empty();
         audio.play(Voice::new(1, None, Arc::new(samples), 1.0, looped));
         audio
     }

@@ -195,12 +195,13 @@ mod tests {
     fn one_pipe_per_output_with_mirrored_strip() {
         let a = Ipv4Addr::new(192, 168, 50, 250);
         let b = Ipv4Addr::new(192, 168, 50, 12);
-        // Sorted by address: b's outputs first, then a's; only 6 columns
+        // Sorted by address: b's four outputs first, then a's; only 6 columns
         let segs = strip_per_column(&[a, b], 6, 144);
         let got: Vec<_> = segs.iter().map(|s| (s.controller, s.strip, s.x, s.y, s.direction, s.start)).collect();
         assert_eq!(got.len(), 12, "two segments per output");
         assert_eq!(got[0], (b, 0, 0, 0, Direction::Down, 0));
         assert_eq!(got[1], (b, 0, 0, 143, Direction::Up, 144));
+        assert_eq!(got[6], (b, 3, 3, 0, Direction::Down, 0));
         assert_eq!(got[8], (a, 0, 4, 0, Direction::Down, 0));
 
         let layout = Layout::new(60, 144, &segs).unwrap();
